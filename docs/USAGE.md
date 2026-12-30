@@ -7,7 +7,12 @@ localcoder serve [--background] [--port 8080] [--backend llama|mock]
 localcoder start [--port 8080] [--backend llama|mock]
 localcoder status | stop | restart
 localcoder doctor
-localcoder agent "<task>" [--model <id>] [--delete-file <path>] [--session <id>] [--resume <task_id>]
+localcoder chat [--model <id>] [--mode chat|plan|agent|orchestrate] [--port <port>] [--session <id>]
+localcoder opencode [<id> ...] [--tools] [--orchestrate] [--v1] [--write [path]] [--global] [--provider-id <id>] [--port <port>]
+localcoder vscode <id> [<id> ...] [--continue|--opencode] [--tools] [--port <port>] [--input-tokens <count>]
+localcoder index [path] [--sync|--full] [--status] [--clear] [--watch]
+localcoder agent "<task>" [--mode agent|orchestrate|plan] [--strategy auto|resident|sequential] [--model <id>] [--delete-file <path>] [--session <id>] [--resume <task_id>]
+localcoder orchestrate "<task>" [--orchestrator <id>] [--planner <id>] [--researcher <id>] [--coder <id>] [--reviewer <id>] [--fast <id>] [--strategy auto|resident|sequential] [--plan-only] [--session <id>] [--backend llama|mock]
 localcoder files delete <path>
 localcoder undo [task_id] [--force]
 localcoder models list [--downloaded]
@@ -18,6 +23,7 @@ localcoder models ps [--port <port>]
 localcoder run <id> "<prompt>" [--port <port>]
 localcoder config [list | path | get <key> | set <key> <json> | unset <key>]
 localcoder verify [--model <file.gguf>] [--llama-server <path>] [--skip-agent] [--json-trials N] [--agent-seconds N]
+localcoder update [--check] [--yes] [--remote <name>] [--branch <name>]
 ```
 
 (During development without a build step, prefix these with `npx tsx src/cli/index.ts` instead of `localcoder`, e.g. `npx tsx src/cli/index.ts doctor`.)
@@ -283,3 +289,66 @@ Review includes a complete task diff and up to four current-file excerpts. Requi
 Use `localcoder agent "continue"` or `--resume <task_id>` after an interruption. Saved model assignments take precedence over current role configuration; interrupted reviews rerun validation. Cancellation and malformed model output preserve a resumable error instead of assuming approval. Undo remains available without loading a model.
 
 Every selected model must fit the hardware policy individually. Sequential loading does not make an oversized model fit, and this workflow does not implement selective tensor loading. Real random-weight fixture tests verify engine switching and process cleanup; trained-model planning, editing, and review quality require separate evaluation with suitable installed models.
+
+## Interactive chat (`localcoder chat`)
+
+Start the server (`localcoder start`), then open the terminal REPL:
+
+```bash
+localcoder chat --model localcoder-auto --mode chat
+localcoder chat --mode orchestrate
+```
+
+Slash commands inside chat: `/mode <chat|plan|agent|orchestrate>`, `/plan <task>`, `/approve`, `/orchestrate <task>`, `/agent <task>`, `/review`, `/model [id|orchestrate|auto]`, `/models`, `/compact`, `/diff`, `/undo [task_id]`, `/context <query>`, `/status`, `/update [--check]`, `/clear`, `/exit`. Attach sandboxed workspace files inline with `@path/to/file`. Reasoning blocks (`<think>...</think>`) are displayed separately, and each turn reports routed model, TTFT, and throughput.
+
+## OpenCode setup
+
+```bash
+localcoder opencode --tools --orchestrate --write
+localcoder opencode qwen3-0.6b-q8-0 --tools --global
+localcoder opencode qwen3-0.6b-q8-0 --tools --v1
+```
+
+By default, `localcoder opencode` outputs native **OpenCode V2** `opencode.json` (`providers` using `@opencode/ai/providers/openai-compatible`, `settings.baseURL`, `compatibility`, capability flags, and routed `limit: { context, input, output }`). Add `--orchestrate` to configure the virtual `localcoder-orchestrate` model and `plan`/`build`/`review`/`explore` agents. Use `--write [path]` or `--global` to merge atomically into an existing config while preserving other providers and agents. When `LOCALCODER_API_TOKEN` is set, the config references `{env:LOCALCODER_API_TOKEN}` instead of printing the secret.
+
+You can also use `localcoder vscode <id> --opencode --tools` as a shorthand alias.
+
+## Anthropic Messages API and remote providers
+
+Clients that speak the Anthropic Messages API can call `POST http://127.0.0.1:8080/v1/messages` (streaming SSE and non-streaming JSON), supporting `system`, text, thinking, `tool_use`/`tool_result`, `tool_choice`, and virtual `localcoder-orchestrate` routing. Use `GET /v1/models?include_virtual=true` to list virtual routing models alongside installed models, and `GET /health` for liveness checks.
+
+External OpenAI- or Anthropic-compatible providers can be opted into via `~/.localcoder/providers.json`, `LOCALCODER_PROVIDERS`, or `.localcoder/agent.json`. API keys are read strictly from environment variables.
+
+## Multi-model orchestrate mode
+
+```bash
+localcoder orchestrate "Refactor token validation and update tests"
+localcoder orchestrate "Inspect auth flow" --plan-only
+localcoder orchestrate "Fix parser bug" --planner <id> --researcher <id> --coder <id> --reviewer <id> --strategy auto
+```
+
+HTTP: `POST /v1/agent/orchestrate` (or `POST /v1/agent/run` with `"mode": "orchestrate"` or `"plan"`) streams SSE events including `model`, `plan`, `step_update`, `thinking`, `tool_call`, `tool_result`, `observation`, `diff`, `telemetry`, and `done`.
+
+Strategies: `auto` keeps multiple role models warm when memory budget >= 12 GB and swaps cleanly (reusing identical models without reload) on tighter RAM; `resident` prefers keeping role models warm; `sequential` unloads between different models. Role fallback chains automatically fill unassigned roles across local GGUF, `foundry/`, and configured remote providers.
+
+## Big-project tools and context management
+
+- **Incremental indexing:** `localcoder index .` automatically runs an mtime+size incremental sync when an index already exists (`--full` forces a complete rebuild). Binary files, files over 2 MB, and common build/cache/vendor directories (`.next`, `.turbo`, `__pycache__`, `.venv`, `vendor`, `out`, etc.) are skipped automatically.
+- **Navigation and editing tools:** `repo_overview` summarizes top directories, languages, file counts, and key entrypoints; `file_outline` returns imports and symbol line ranges; `read_file` supports `start_line`/`end_line`, `around_line`/`context_lines`, `symbol` jumps, `numbered: true`, and `has_more`/`next_start_line` hints; `apply_patch` supports atomic `edits: [{ old_text, new_text }]` (`multi_replace`) with nearest-line mismatch hints; `search` supports `path_prefix`, `language`, and multi-term fallback ranking; `list_files` supports `depth`, `glob`, `dirs_only`, and `offset`; `grep` supports `files_only`, `context_lines`, `case_sensitive`, and binary skipping.
+- **Context management:** Large current files fall back to focused excerpts and outlines, Stage 3 extracts code-like tokens from natural-language queries, Stage 4 resolves TS/JS/Python/Go/Rust imports (including `.js` → `.ts` ESM imports) and reverse callers, heuristic file summaries include declaration outlines, and project/conversation memory layers are relevance-ranked and capped to 35% of the budget (when budget >= 256 tokens) so repository code is not starved.
+
+## Remote git updates and environment variables
+
+```bash
+localcoder update --check
+localcoder update [--yes] [--remote origin] [--branch main]
+```
+
+`localcoder update` inspects your git checkout against the remote branch (`git fetch`, `rev-list`, and commit summary), refuses to pull if the checkout has uncommitted changes, prompts before running `git pull --ff-only`, installs dependencies if `package.json`/`package-lock.json` changed, and rebuilds. Interactive terminal commands perform a cached read-only check (24h TTL) and prompt when upstream is ahead; pipes, CI, and machine-readable commands (`vscode`, `opencode`, `config`, `run`) are never prompted.
+
+Key environment variables:
+- `LOCALCODER_NO_UPDATE_CHECK=1` — disable automatic git update checks.
+- `LOCALCODER_MAX_BODY_BYTES` — override the default 1 MiB HTTP request body limit.
+- `LOCALCODER_CACHE_RAM_MB` — bound `llama-server` prompt-cache RAM (`--cache-ram`).
+- `LOCALCODER_FLASH_ATTN=1`, `LOCALCODER_THREADS`, `LOCALCODER_BATCH_SIZE` — opt-in `llama-server` tuning flags.
+- `LOCALCODER_LINUX_MEM_AVAILABLE=1` — use `/proc/meminfo` `MemAvailable` instead of `os.freemem()` on Linux.

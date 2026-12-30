@@ -84,7 +84,7 @@ export interface TaskClassifier {
 // ---------------------------------------------------------------------------
 
 export type Quantization = "Q4_K_M" | "Q5_K_M" | "Q6_K" | "Q8_0" | "mxfp4" | "Q4_0" | "Q4_K_S" | "Q5_K_S" | "Q3_K_M" | "Q2_K" | "F16" | "F32" | "other";
-export type Capability = "fim" | "tool_calling" | "long_context";
+export type Capability = "fim" | "tool_calling" | "long_context" | "reasoning";
 
 export interface ModelRegistryEntry {
   model_id: string;
@@ -112,6 +112,7 @@ export interface RoutingDecision {
   kv_cache_dtype: KvCacheDtype;
   max_output_tokens: number;
   gpu_offload_fraction: number;
+  prompt_cache_mb?: number;
 }
 
 export interface RouterRejection {
@@ -456,8 +457,11 @@ export type Verification = "full" | "targeted" | "syntax_only" | "none";
 
 // Phase 2: the Phase 0 placeholders for AgentEvent/CodingAgent were unused stubs; reshaped here.
 export type AgentEvent =
-  | { type: "model"; task_id: string; phase: string; role: "planner" | "coder" | "reviewer"; model_id: string }
+  | { type: "model"; task_id: string; phase: string; role: "orchestrator" | "planner" | "researcher" | "coder" | "reviewer" | "fast"; model_id: string }
   | { type: "plan"; task_id: string; phase: string; steps: string[] }
+  | { type: "step_update"; task_id: string; steps: { id: string; title: string; role: string; status: "pending" | "in_progress" | "done" | "failed" | "skipped" }[] }
+  | { type: "thinking"; task_id: string; phase: string; role?: string; content: string }
+  | { type: "telemetry"; task_id: string; duration_ms: number; roles: Record<string, { model_id: string; calls: number; prompt_tokens: number; latency_ms: number }> }
   | { type: "tool_call"; task_id: string; phase: string; id: number; name: string; args: unknown }
   | { type: "tool_result"; task_id: string; phase: string; id: number; name: string; result: ToolResult }
   | { type: "observation"; task_id: string; phase: string; content: string; ref?: string }

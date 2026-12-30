@@ -100,11 +100,12 @@ export async function runModels(args: string[] = []): Promise<void> {
     quant: e.quantization,
     ctx: e.context_limit.toLocaleString(),
     est_gb: e.estimated_memory_gb.toFixed(1),
+    caps: e.capabilities.map((c) => c === "tool_calling" ? "tools" : c === "long_context" ? "long-ctx" : c).join(", ") || "-",
     downloaded: isDownloaded(e) ? "yes" : modelDownloads.has(e.model_id) ? "no — download available" : "no — import a GGUF",
   }));
   const w = (k: keyof (typeof rows)[0], min: number) => Math.max(min, ...rows.map((r) => r[k].length));
-  const widths = { model_id: w("model_id", 8), params: w("params", 6), quant: w("quant", 5), ctx: w("ctx", 3), est_gb: w("est_gb", 6) };
+  const widths = { model_id: w("model_id", 8), params: w("params", 6), quant: w("quant", 5), ctx: w("ctx", 3), est_gb: w("est_gb", 6), caps: w("caps", 12) };
   const pad = (s: string, n: number) => s.padEnd(n);
-  console.log(`${pad("MODEL_ID", widths.model_id)}  ${pad("PARAMS", widths.params)}  ${pad("QUANT", widths.quant)}  ${pad("CTX", widths.ctx)}  ${pad("EST_GB", widths.est_gb)}  DOWNLOADED`);
-  for (const r of rows) console.log(`${pad(r.model_id, widths.model_id)}  ${pad(r.params, widths.params)}  ${pad(r.quant, widths.quant)}  ${pad(r.ctx, widths.ctx)}  ${pad(r.est_gb, widths.est_gb)}  ${r.downloaded}`);
+  console.log(`${pad("MODEL_ID", widths.model_id)}  ${pad("PARAMS", widths.params)}  ${pad("QUANT", widths.quant)}  ${pad("CTX", widths.ctx)}  ${pad("EST_GB", widths.est_gb)}  ${pad("CAPABILITIES", widths.caps)}  DOWNLOADED`);
+  for (const r of rows) console.log(`${pad(r.model_id, widths.model_id)}  ${pad(r.params, widths.params)}  ${pad(r.quant, widths.quant)}  ${pad(r.ctx, widths.ctx)}  ${pad(r.est_gb, widths.est_gb)}  ${pad(r.caps, widths.caps)}  ${r.downloaded}`);
 }

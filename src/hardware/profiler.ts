@@ -6,6 +6,7 @@ import * as macos from "./macos";
 
 const SAFETY_MARGIN_GB = 0.5;
 const SAMPLE_INTERVAL_MS = 7000;
+const SAMPLE_CACHE_TTL_MS = 1500;
 
 function currentPlatform(): Platform {
   const p = os.platform();
@@ -31,30 +32,27 @@ export class HardwareProfiler implements IHardwareProfiler {
   private listeners: ((p: HardwareProfile) => void)[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastProfile: HardwareProfile | null = null;
+  private lastSampleAt = 0;
+  private staticInfo: {
+    platform: Platform;
+    ram_total_gb: number;
+    os_reserve_gb: number;
+    cpu: HardwareProfile["cpu"];
+    gpu: HardwareProfile["gpu"];
+  } | null = null;
 
-  async sample(): Promise<HardwareProfile> {
+  private getStaticInfo() {
+    if (this.staticInfo) return this.staticInfo;
     const platform = currentPlatform();
     const mod = platformModule(platform);
-
-    const ram_total_gb = os.totalmem() / 1024 ** 3;
-    const ram_available_gb = (platform === "macos" ? macos.readAvailableMemory() : os.freemem()) / 1024 ** 3;
-    const os_reserve_gb =
-      platform === "windows" ? windows.OS_RESERVE_GB : platform === "macos" ? macos.OS_RESERVE_GB : linux.OS_RESERVE_GB;
-
-    const memory_budget_gb = Math.max(0, ram_available_gb - os_reserve_gb - SAFETY_MARGIN_GB);
-
-    const thermal = mod.readThermal();
-    const battery = mod.readBattery();
     const gpuInfo = mod.readGpu();
-
     const cpus = os.cpus();
     const arch = os.arch() === "arm64" ? "arm64" : "x86_64";
-
-    const profile: HardwareProfile = {
-      ram_total_gb: round2(ram_total_gb),
-      ram_available_gb: round2(ram_available_gb),
-      memory_budget_gb: round2(memory_budget_gb),
-      ram_pressure: pressureFrom(memory_budget_gb),
+    this.staticInfo = {
+      platform,
+      ram_total_gb: os.totalmem() / 1024 ** 3,
+      os_reserve_gb:
+        platform === "windows" ? windows.OS_RESERVE_GB : platform === "macos" ? macos.OS_RESERVE_GB : linux.OS_RESERVE_GB,
       cpu: {
         cores: cpus.length,
         arch,
@@ -65,6 +63,42 @@ export class HardwareProfiler implements IHardwareProfiler {
         vram_gb: "vram_gb" in gpuInfo ? gpuInfo.vram_gb : undefined,
         unified_memory: "unified_memory" in gpuInfo ? !!gpuInfo.unified_memory : false,
       },
+    };
+    return this.staticInfo;
+  }
+
+  invalidateCache(): void {
+    this.lastProfile = null;
+    this.lastSampleAt = 0;
+  }
+
+  async sample(opts?: { fresh?: boolean }): Promise<HardwareProfile> {
+    const now = Date.now();
+    if (!opts?.fresh && this.lastProfile && now - this.lastSampleAt < SAMPLE_CACHE_TTL_MS) {
+      return this.lastProfile;
+    }
+
+    const info = this.getStaticInfo();
+    const mod = platformModule(info.platform);
+    const availableBytes =
+      info.platform === "macos"
+        ? macos.readAvailableMemory()
+        : info.platform === "linux" && process.env.LOCALCODER_LINUX_MEM_AVAILABLE === "1"
+          ? linux.readAvailableMemory()
+          : os.freemem();
+    const ram_available_gb = availableBytes / 1024 ** 3;
+    const memory_budget_gb = Math.max(0, ram_available_gb - info.os_reserve_gb - SAFETY_MARGIN_GB);
+
+    const thermal = mod.readThermal();
+    const battery = mod.readBattery();
+
+    const profile: HardwareProfile = {
+      ram_total_gb: round2(info.ram_total_gb),
+      ram_available_gb: round2(ram_available_gb),
+      memory_budget_gb: round2(memory_budget_gb),
+      ram_pressure: pressureFrom(memory_budget_gb),
+      cpu: info.cpu,
+      gpu: info.gpu,
       battery,
       thermal_state: thermal.state,
       thermal_confidence: thermal.confidence,
@@ -72,6 +106,7 @@ export class HardwareProfiler implements IHardwareProfiler {
     };
 
     this.lastProfile = profile;
+    this.lastSampleAt = now;
     return profile;
   }
 
@@ -79,7 +114,7 @@ export class HardwareProfiler implements IHardwareProfiler {
     this.listeners.push(cb);
     if (!this.timer) {
       this.timer = setInterval(async () => {
-        const p = await this.sample();
+        const p = await this.sample({ fresh: true });
         for (const l of this.listeners) l(p);
       }, SAMPLE_INTERVAL_MS);
       // Don't hold the process open just for polling.

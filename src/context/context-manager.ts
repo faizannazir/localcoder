@@ -22,16 +22,64 @@ function snippetFromContent(content: string, startLine: number, endLine: number)
   return lines.slice(Math.max(0, startLine - 1), Math.min(lines.length, endLine)).join("\n");
 }
 
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "how", "does", "what", "from", "this", "that", "into", "are", "was", "were", "can", "not",
+  "fix", "add", "update", "change", "error", "bug", "test", "file", "code",
+  "please", "explain", "show", "tell", "help", "make", "find", "look", "need", "want", "work", "works", "working", "behaves", "using", "about", "where", "when", "why",
+]);
+
+function extractQueryTokens(query: string): string[] {
+  const raw = query.match(/[\p{L}\p{N}_$]{3,}/gu) ?? [];
+  const filtered = [...new Set(raw.filter((t) => !STOP_WORDS.has(t.toLowerCase())))];
+  filtered.sort((a, b) => {
+    const aCode = /[A-Z_]/.test(a) ? 1 : 0;
+    const bCode = /[A-Z_]/.test(b) ? 1 : 0;
+    return bCode - aCode || b.length - a.length;
+  });
+  return filtered.slice(0, 5);
+}
+
+function buildCompactOutline(content: string, symbols: SymbolRef[], queryTokens: string[]): string {
+  const lines = content.split("\n");
+  const head = lines.slice(0, Math.min(25, lines.length));
+  const parts: string[] = [head.join("\n")];
+  if (symbols.length > 0) {
+    parts.push("// Symbols:");
+    for (const s of symbols.slice(0, 20)) {
+      parts.push(`// L${s.start_line}-${s.end_line}: ${(s.signature ?? s.qualified_name).slice(0, 100)}`);
+    }
+  }
+  if (queryTokens.length > 0 && lines.length > 25) {
+    const lowerTokens = queryTokens.map((t) => t.toLowerCase());
+    const matches: string[] = [];
+    for (let i = 25; i < lines.length && matches.length < 15; i++) {
+      const lower = lines[i].toLowerCase();
+      if (lowerTokens.some((t) => lower.includes(t))) {
+        matches.push(`// L${i + 1}: ${lines[i].trim().slice(0, 100)}`);
+      }
+    }
+    if (matches.length > 0) {
+      parts.push("// Relevant lines:", ...matches);
+    }
+  }
+  return parts.join("\n");
+}
+
 function extractImportPaths(content: string, language: string): string[] {
   const paths: string[] = [];
   if (language === "typescript" || language === "javascript") {
     for (const m of content.matchAll(/import\s+(?:[^'"]+\s+from\s+)?['"]([^'"]+)['"]/g)) paths.push(m[1]);
+    for (const m of content.matchAll(/export\s+(?:[^'"]+\s+from\s+)?['"]([^'"]+)['"]/g)) paths.push(m[1]);
     for (const m of content.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)) paths.push(m[1]);
   } else if (language === "python") {
     for (const m of content.matchAll(/^\s*from\s+([\w.]+)\s+import/gm)) paths.push(m[1].replace(/\./g, "/"));
     for (const m of content.matchAll(/^\s*import\s+([\w.]+)/gm)) paths.push(m[1].replace(/\./g, "/"));
+  } else if (language === "go") {
+    for (const m of content.matchAll(/^\s*import\s+"([^"]+)"/gm)) paths.push(m[1]);
+  } else if (language === "rust") {
+    for (const m of content.matchAll(/^\s*(?:pub\s+)?mod\s+([A-Za-z_]\w*)\s*;/gm)) paths.push(`./${m[1]}`);
   }
-  return paths.filter((p) => p.startsWith(".") || language === "python"); // only relative/local imports are resolvable within the repo; package imports (e.g. "react") have no local file to attach
+  return paths.filter((p) => p.startsWith(".") || language === "python" || language === "go"); // only local/resolvable imports
 }
 
 export class DefaultContextManager implements IContextManager {
@@ -94,10 +142,11 @@ export class DefaultContextManager implements IContextManager {
     if (remaining() <= 0) return this.finish(bundle, basisSeenMeasured, basisSeenEstimated);
 
     // --- Stage 2: relevant function/class --------------------------------------
+    let currentFileSymbols: SymbolRef[] = [];
     if (request.currentFile) {
-      const symbols = await this.index.getSymbols(request.currentFile);
+      currentFileSymbols = await this.index.getSymbols(request.currentFile);
       const target =
-        (request.currentSymbol && symbols.find((s) => s.name === request.currentSymbol || s.qualified_name === request.currentSymbol)) ||
+        (request.currentSymbol && currentFileSymbols.find((s) => s.name === request.currentSymbol || s.qualified_name === request.currentSymbol)) ||
         null;
       if (target && currentFileRecord) {
         await tryAdd({
@@ -112,8 +161,59 @@ export class DefaultContextManager implements IContextManager {
     bundle.stage_reached = 2;
     if (remaining() <= 0) return this.finish(bundle, basisSeenMeasured, basisSeenEstimated);
 
+    // --- Stage 2b: large current file focused fallback -------------------------
+    const queryTokens = extractQueryTokens(request.query);
+    if (currentFileRecord && !fullyIncludedFiles.has(currentFileRecord.path) && remaining() > 40) {
+      let addedSelected = false;
+      if (request.selectedText && request.selectedText.trim()) {
+        const idx = currentFileRecord.content.indexOf(request.selectedText);
+        if (idx !== -1) {
+          const startLine = currentFileRecord.content.slice(0, idx).split("\n").length;
+          const endLine = startLine + request.selectedText.split("\n").length - 1;
+          const winStart = Math.max(1, startLine - 25);
+          const winEnd = endLine + 25;
+          addedSelected = await tryAdd({
+            path: currentFileRecord.path,
+            snippet: snippetFromContent(currentFileRecord.content, winStart, winEnd),
+            why: "current file (around selection)",
+            range: [winStart, winEnd],
+          });
+        }
+      }
+      if (!addedSelected && remaining() > 40) {
+        const capTokens = Math.floor(remaining() * 0.65);
+        let outline = buildCompactOutline(currentFileRecord.content, currentFileSymbols, queryTokens);
+        const outlineLines = outline.split("\n");
+        if (outlineLines.length > 0 && outline.length / 4 > capTokens) {
+          outline = outlineLines.slice(0, Math.max(8, Math.floor(capTokens / 10))).join("\n");
+        }
+        await tryAdd({
+          path: currentFileRecord.path,
+          snippet: outline,
+          why: "current file (focused excerpt)",
+          range: [1, Math.min(25, currentFileRecord.content.split("\n").length)],
+        });
+      }
+    }
+    if (remaining() <= 0) return this.finish(bundle, basisSeenMeasured, basisSeenEstimated);
+
     // --- Stage 3: related symbols (broader symbol search on the query) ---------
-    const symbolHits = await this.index.query(request.query, "symbol", 8);
+    let symbolHits = await this.index.query(request.query, "symbol", 8);
+    if (symbolHits.length === 0 && /[\s/.,:;!?()-]/.test(request.query) && queryTokens.length > 0) {
+      const seenSym = new Set<string>();
+      const collected: typeof symbolHits = [];
+      for (const tok of queryTokens) {
+        const hits = await this.index.query(tok, "symbol", 4);
+        for (const h of hits) {
+          const key = `${h.path}:${h.line_start ?? 0}`;
+          if (!seenSym.has(key)) {
+            seenSym.add(key);
+            collected.push(h);
+          }
+        }
+      }
+      symbolHits = collected;
+    }
     for (const hit of symbolHits) {
       if (remaining() <= 0) break;
       if (!hit.path || hit.line_start === undefined || hit.line_end === undefined) continue;
@@ -129,7 +229,7 @@ export class DefaultContextManager implements IContextManager {
     bundle.stage_reached = 3;
     if (remaining() <= 0) return this.finish(bundle, basisSeenMeasured, basisSeenEstimated);
 
-    // --- Stage 4: imports / dependencies of the current file --------------------
+    // --- Stage 4: imports / dependencies + reverse callers ---------------------
     if (currentFileRecord) {
       const importPaths = extractImportPaths(currentFileRecord.content, currentFileRecord.language);
       for (const imp of importPaths) {
@@ -138,15 +238,46 @@ export class DefaultContextManager implements IContextManager {
         if (!resolved) continue;
         const file = await this.index.getFile(resolved);
         if (!file) continue;
-        await tryAdd({ path: file.path, snippet: file.content, why: `import of current file` });
+        const addedWhole = await tryAdd({ path: file.path, snippet: file.content, why: `import of current file` });
+        if (!addedWhole && remaining() > 60) {
+          const syms = await this.index.getSymbols(file.path);
+          const head = file.content.split("\n").slice(0, 30).join("\n");
+          const sigs = syms.slice(0, 15).map((s) => `// ${s.signature ?? s.qualified_name}`).join("\n");
+          await tryAdd({
+            path: file.path,
+            snippet: sigs ? `${head}\n${sigs}` : head,
+            why: "import of current file (outline)",
+            range: [1, Math.min(30, file.content.split("\n").length)],
+          });
+        }
+      }
+      const importerStore = this.index as Partial<{ findImporters(targetPath: string, limit?: number): string[] }>;
+      if (typeof importerStore.findImporters === "function" && remaining() > 80) {
+        const importers = importerStore.findImporters(currentFileRecord.path, 2);
+        const targetStem = currentFileRecord.path.split("/").pop()?.replace(/\.[^.]+$/, "") ?? "";
+        for (const impPath of importers) {
+          if (remaining() <= 40) break;
+          const file = await this.index.getFile(impPath);
+          if (!file) continue;
+          const lines = file.content.split("\n");
+          const hitIdx = targetStem ? lines.findIndex((l) => l.includes(targetStem)) : 0;
+          const start = Math.max(1, (hitIdx === -1 ? 0 : hitIdx) + 1 - 5);
+          const end = Math.min(lines.length, start + 25);
+          await tryAdd({
+            path: file.path,
+            snippet: snippetFromContent(file.content, start, end),
+            why: "imports current file",
+            range: [start, end],
+          });
+        }
       }
     }
     bundle.stage_reached = 4;
     if (remaining() <= 0) return this.finish(bundle, basisSeenMeasured, basisSeenEstimated);
 
     // --- Stage 5: relevant tests -------------------------------------------------
-    const textHitsForTests = await this.index.query(request.query, "text", 15);
-    for (const hit of textHitsForTests) {
+    const textHits = await this.index.query(request.query, "text", 15);
+    for (const hit of textHits) {
       if (remaining() <= 0) break;
       if (!TEST_PATH_PATTERNS.some((re) => re.test(hit.path))) continue;
       if (!hit.snippet) continue;
@@ -156,7 +287,6 @@ export class DefaultContextManager implements IContextManager {
     if (remaining() <= 0) return this.finish(bundle, basisSeenMeasured, basisSeenEstimated);
 
     // --- Stage 6: other related repository files (broad text search) -----------
-    const textHits = await this.index.query(request.query, "text", 15);
     for (const hit of textHits) {
       if (remaining() <= 0) break;
       if (!hit.snippet) continue;
@@ -178,9 +308,32 @@ export class DefaultContextManager implements IContextManager {
   private async resolveImportToIndexedPath(importSpecifier: string, fromFile: string): Promise<string | null> {
     const path = await import("path");
     const dir = path.dirname(fromFile);
-    const candidates = [importSpecifier, `${importSpecifier}.ts`, `${importSpecifier}.tsx`, `${importSpecifier}.js`, `${importSpecifier}.py`, `${importSpecifier}/index.ts`];
+    const stripped = importSpecifier.replace(/\.(js|mjs|cjs)$/i, "");
+    const bases = stripped !== importSpecifier ? [importSpecifier, stripped] : [importSpecifier];
+    const candidates: string[] = [];
+    for (const b of bases) {
+      candidates.push(
+        b,
+        `${b}.ts`,
+        `${b}.tsx`,
+        `${b}.mts`,
+        `${b}.cts`,
+        `${b}.js`,
+        `${b}.jsx`,
+        `${b}.mjs`,
+        `${b}.cjs`,
+        `${b}.py`,
+        `${b}/index.ts`,
+        `${b}/index.tsx`,
+        `${b}/index.js`,
+        `${b}/__init__.py`
+      );
+    }
+    const seen = new Set<string>();
     for (const c of candidates) {
       const joined = path.normalize(path.join(dir, c)).split(path.sep).join("/");
+      if (seen.has(joined)) continue;
+      seen.add(joined);
       if (await this.index.getFile(joined)) return joined;
     }
     return null;

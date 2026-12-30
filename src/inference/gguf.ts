@@ -72,6 +72,7 @@ export interface GgufMeta {
   kv: Record<string, string | number | boolean | { array_len: number }>;
   has_fim_tokens: boolean;
   chat_template_mentions_tools: boolean;
+  chat_template_mentions_reasoning: boolean;
 }
 
 export function readGgufMeta(file: string): GgufMeta {
@@ -87,7 +88,7 @@ export function readGgufMeta(file: string): GgufMeta {
     const tensor_count = r.u64();
     const kv_count = r.u64();
     if (kv_count > 100_000) throw new Error(`implausible GGUF key count ${kv_count} (corrupt file?)`);
-    const meta: GgufMeta = { version, tensor_count, kv_count, file_size: size, kv: {}, has_fim_tokens: false, chat_template_mentions_tools: false };
+    const meta: GgufMeta = { version, tensor_count, kv_count, file_size: size, kv: {}, has_fim_tokens: false, chat_template_mentions_tools: false, chat_template_mentions_reasoning: false };
     for (let i = 0; i < kv_count; i++) {
       const key = r.string();
       readValue(r, key, r.u32(), meta, false);
@@ -100,7 +101,11 @@ function readValue(r: Reader, key: string, type: number, meta: GgufMeta, inArray
   if (type === T.STR) {
     const s = r.string();
     if (!inArray) {
-      if (key === "tokenizer.chat_template") { meta.chat_template_mentions_tools = /\btools?\b/.test(s); meta.kv[key] = s.slice(0, 80); }
+      if (key === "tokenizer.chat_template") {
+        meta.chat_template_mentions_tools = /\btools?\b/.test(s);
+        meta.chat_template_mentions_reasoning = /<think>|enable_thinking|reasoning_content|\bthinking\b/i.test(s);
+        meta.kv[key] = s.slice(0, 80);
+      }
       else meta.kv[key] = s;
     }
     return;
@@ -186,6 +191,7 @@ export function entryFromGguf(file: string, meta: GgufMeta = readGgufMeta(file))
   const caps: Capability[] = [];
   if (meta.has_fim_tokens) caps.push("fim");
   if (meta.chat_template_mentions_tools) caps.push("tool_calling");
+  if (meta.chat_template_mentions_reasoning) caps.push("reasoning");
   if ((s.context_length ?? 0) >= 100_000) caps.push("long_context");
   const entry: ModelRegistryEntry = {
     model_id: base.toLowerCase().replace(/[^a-z0-9.]+/g, "-").replace(/^-|-$/g, ""),

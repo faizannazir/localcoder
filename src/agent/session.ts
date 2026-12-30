@@ -45,7 +45,10 @@ export async function openAgentSession(opts: {
     closeMemory = () => memory.close();
     const indexService = new IndexService(opts.root, index, memory);
     let indexedNow = false;
-    if (opts.indexIfEmpty !== false && (await index.stats()).files === 0) { await indexService.indexAll(); indexedNow = true; }
+    if (opts.indexIfEmpty !== false) {
+      if ((await index.stats()).files === 0) { await indexService.indexAll(); indexedNow = true; }
+      else { await indexService.syncIndex(); }
+    }
     const config = opts.config ?? loadAgentConfig(opts.root);
     const agent = new CodingAgent({
       root: opts.root, index, memory, indexService,

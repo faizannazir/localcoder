@@ -14,9 +14,9 @@ const SAFETY_MARGIN_GB = 0.5;
 const MAX_OUTPUT_TOKENS: Record<TaskClass, number> = {
   autocomplete: 64,
   chat_simple: 512,
-  normal_coding: 1024,
-  hard_agent: 2048,
-  code_review: 1024,
+  normal_coding: 2048,
+  hard_agent: 4096,
+  code_review: 2048,
 };
 
 /**
@@ -25,7 +25,8 @@ const MAX_OUTPUT_TOKENS: Record<TaskClass, number> = {
  */
 export function fitsMemoryBudget(entry: ModelRegistryEntry, decision: RoutingDecision, policy: ResourcePolicy): boolean {
   const kv_gb = decision.kv_cache_budget_mb / 1024;
-  return entry.estimated_memory_gb + kv_gb + RUNTIME_OVERHEAD_GB + SAFETY_MARGIN_GB <= policy.memory_budget_gb;
+  const cache_gb = (decision.prompt_cache_mb ?? 0) / 1024;
+  return entry.estimated_memory_gb + kv_gb + cache_gb + RUNTIME_OVERHEAD_GB + SAFETY_MARGIN_GB <= policy.memory_budget_gb;
 }
 
 /**
@@ -113,6 +114,12 @@ export class DefaultModelRouter implements IModelRouter {
       for (const ctx_window of ctxs) {
         for (const dtype of dtypes) {
           const kv_cache_budget_mb = estimateKvCacheMb(entry, ctx_window, dtype);
+          const baseUsedGb = entry.estimated_memory_gb + kv_cache_budget_mb / 1024 + RUNTIME_OVERHEAD_GB + SAFETY_MARGIN_GB;
+          const headroomGb = policy.memory_budget_gb - baseUsedGb;
+          const prompt_cache_mb =
+            policy.power_mode !== "low_memory" && headroomGb >= 2.0
+              ? Math.min(512, Math.floor((headroomGb - 1.0) * 256))
+              : 0;
           const decision: RoutingDecision = {
             model_id: entry.model_id,
             ctx_window,
@@ -120,9 +127,10 @@ export class DefaultModelRouter implements IModelRouter {
             kv_cache_dtype: dtype,
             max_output_tokens: Math.min(MAX_OUTPUT_TOKENS[task], Math.floor(ctx_window / 4)),
             gpu_offload_fraction: policy.max_gpu_offload_fraction,
+            ...(prompt_cache_mb >= 64 ? { prompt_cache_mb } : {}),
           };
           if (fitsMemoryBudget(entry, decision, policy)) return decision;
-          lastRequired = entry.estimated_memory_gb + kv_cache_budget_mb / 1024 + RUNTIME_OVERHEAD_GB + SAFETY_MARGIN_GB;
+          lastRequired = baseUsedGb;
         }
       }
       attempted.push({ model_id: entry.model_id, required_gb: lastRequired, budget_gb: policy.memory_budget_gb }); // requirement at the smallest configuration tried

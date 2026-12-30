@@ -25,7 +25,7 @@ export const TRANSITIONS: Record<AgentPhase, AgentPhase[]> = {
 
 export interface EditRecord {
   path: string;
-  op: "patch" | "replace" | "write" | "format" | "delete";
+  op: "patch" | "replace" | "multi_replace" | "write" | "format" | "delete";
   before_hash: string | null;
   after_hash: string | null;
   before_mode?: number;
@@ -36,11 +36,12 @@ export interface EditRecord {
 }
 
 export interface ProposedEdit {
-  op: "patch" | "replace" | "write" | "delete";
+  op: "patch" | "replace" | "multi_replace" | "write" | "delete";
   path: string;
   patch?: string;
   old_text?: string;
   new_text?: string;
+  edits?: { old_text: string; new_text: string }[];
   content?: string;
   status: "pending" | "applied" | "failed";
   error?: string;

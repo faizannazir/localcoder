@@ -48,10 +48,37 @@ export interface AgentDeps {
   now?: () => number;
   aborted?: () => boolean;
   signal?: AbortSignal;
-  limits?: { max_fix_attempts?: number; max_reason_retries?: number; max_iterations?: number };
+  limits?: { max_fix_attempts?: number; max_reason_retries?: number; max_iterations?: number; max_view_files?: number };
 }
 
 interface View { path: string; content: string; start: number; end: number; total: number; hash: string; version?: string; partial: boolean }
+
+export function extractLocationsFromFailure(failure: string): { path: string; line?: number }[] {
+  const found: { path: string; line?: number }[] = [];
+  const seen = new Set<string>();
+  const patterns = [
+    /(?:\(|at\s+|file:\/\/\/?)([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)(?::\d+)?/g,
+    /File "([^"]+\.py)", line (\d+)/g,
+    /(?:^|[\s'"])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8}):(\d+)/gm,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(failure)) !== null) {
+      const candidate = m[1].replace(/^\.\//, "");
+      const lineNum = Number.parseInt(m[2], 10);
+      const line = Number.isSafeInteger(lineNum) && lineNum > 0 ? lineNum : undefined;
+      if (candidate && !candidate.includes("node_modules/") && !seen.has(candidate)) {
+        seen.add(candidate);
+        found.push({ path: candidate, line });
+      }
+    }
+  }
+  return found.slice(0, 6);
+}
+
+export function extractPathsFromFailure(failure: string): string[] {
+  return extractLocationsFromFailure(failure).map((loc) => loc.path);
+}
 
 export class CodingAgent implements ICodingAgent {
   private limits: Required<NonNullable<AgentDeps["limits"]>>;
@@ -61,9 +88,10 @@ export class CodingAgent implements ICodingAgent {
   private state!: AgentState;
   private deadline = 0;
   private now: () => number;
+  private explorationRounds = 0;
 
   constructor(private d: AgentDeps) {
-    this.limits = { max_fix_attempts: 3, max_reason_retries: 2, max_iterations: 12, ...(d.limits ?? {}) };
+    this.limits = { max_fix_attempts: 3, max_reason_retries: 2, max_iterations: 12, max_view_files: MAX_VIEW_FILES, ...(d.limits ?? {}) };
     this.sandbox = new Sandbox(d.root, new IgnoreRules(d.root));
     if (!d.modelWorkflow && (!d.backend || !d.tokenCounter)) throw new Error("agent requires a backend and token counter or a model workflow");
     this.adaptive = new AdaptiveContextManager(d.index, d.memory, d.tokenCounter ?? new EstimatingTokenCounter());
@@ -267,28 +295,37 @@ export class CodingAgent implements ICodingAgent {
     yield { type: "observation", task_id: this.state.task_id, phase: this.state.phase, content: summary, ref };
   }
 
-  private async *ensureView(p: string): AsyncGenerator<AgentEvent, View | null> {
-    const cached = this.views.get(p);
-    if (cached?.version) {
-      const checked = this.sandbox.resolve(p, false);
-      if (checked.ok && checked.rel === cached.path) {
-        const stat = statSync(checked.abs, { bigint: true, throwIfNoEntry: false });
-        if (stat?.isFile() && fileVersion(stat) === cached.version) return cached;
+  private async *ensureView(p: string, opts?: { start_line?: number; end_line?: number; around_line?: number; context_lines?: number; symbol?: string }): AsyncGenerator<AgentEvent, View | null> {
+    const targeted = Boolean(opts && (opts.start_line !== undefined || opts.end_line !== undefined || opts.around_line !== undefined || opts.symbol !== undefined));
+    if (!targeted) {
+      const cached = this.views.get(p);
+      if (cached?.version) {
+        const checked = this.sandbox.resolve(p, false);
+        if (checked.ok && checked.rel === cached.path) {
+          const stat = statSync(checked.abs, { bigint: true, throwIfNoEntry: false });
+          if (stat?.isFile() && fileVersion(stat) === cached.version) return cached;
+        }
       }
+      this.views.delete(p);
     }
-    this.views.delete(p);
-    const res = yield* this.callTool("read_file", { path: p });
+    const args: Record<string, unknown> = { path: p };
+    if (opts?.start_line !== undefined) args.start_line = opts.start_line;
+    if (opts?.end_line !== undefined) args.end_line = opts.end_line;
+    if (opts?.around_line !== undefined) args.around_line = opts.around_line;
+    if (opts?.context_lines !== undefined) args.context_lines = opts.context_lines;
+    if (opts?.symbol !== undefined) args.symbol = opts.symbol;
+    const res = yield* this.callTool("read_file", args);
     if (!res.ok) { yield* this.observe("read_file", false, `could not read ${p}: ${res.error}`); return null; }
     const dd = res.data as any;
     const v: View = { path: dd.path, content: dd.content, start: dd.start_line, end: dd.end_line, total: dd.total_lines, hash: dd.hash, version: dd.version, partial: dd.partial };
-    this.views.set(p, v);
+    if (!targeted) this.views.set(p, v);
     this.state.files_read[p] = dd.hash;
     return v;
   }
 
   // ------------------------------------------------------------------ context rendering (delta-aware)
   private renderFocus(views: View[]): string {
-    return views.map((v) => `=== ${v.path} (lines ${v.start}-${v.end} of ${v.total}${v.partial ? ", PARTIAL" : ""}, hash ${v.hash.slice(0, 8)}) ===\n${v.content}`).join("\n\n");
+    return views.map((v) => `=== ${v.path} (lines ${v.start}-${v.end} of ${v.total}${v.partial ? ", PARTIAL" : ""}${v.partial && v.end < v.total ? `, has_more: next_start_line=${v.end + 1}` : ""}, hash ${v.hash.slice(0, 8)}) ===\n${v.content}`).join("\n\n");
   }
 
   private async bundleText(tokenBudget: number, focus: View[], adaptive: AdaptiveContextManager): Promise<string> {
@@ -315,16 +352,21 @@ export class CodingAgent implements ICodingAgent {
   // ------------------------------------------------------------------ phases
   private async *doPlan(): AsyncGenerator<AgentEvent> {
     const layout = yield* this.callTool("list_files", { max: 60 });
+    const overview = layout.truncated ? yield* this.callTool("repo_overview", { max_dirs: 20 }) : null;
     const gs = yield* this.callTool("git_status", {});
     const dirty = gs.ok && String((gs.data as any).summary ?? "").trim() ? `uncommitted changes exist before this task:\n${(gs.data as any).summary}` : "";
     const sections = async (budget: number, adaptive: AdaptiveContextManager): Promise<PromptSection[]> => {
       const bundle = await this.bundleText(Math.floor(budget * 0.3), [], adaptive);
-      return [
+      const out: PromptSection[] = [
         { id: "goal", text: this.state.goal, priority: 100, required: true },
         { id: "files", text: layout.ok ? ((layout.data as any).files as string[]).join("\n") : "", priority: 60, shrinkable: true },
         { id: "workspace_state", text: dirty, priority: 50, shrinkable: true },
         { id: "project_context", text: bundle, priority: 30, shrinkable: true },
       ];
+      if (overview?.ok) {
+        out.splice(2, 0, { id: "repo_overview", text: JSON.stringify(overview.data), priority: 55, shrinkable: true });
+      }
+      return out;
     };
     const out = yield* this.askModel("planner", PLAN_SYS, sections, (o) => {
       const x = o as any;
@@ -355,7 +397,7 @@ export class CodingAgent implements ICodingAgent {
   private async *doRead(): AsyncGenerator<AgentEvent> {
     let n = 0;
     for (const p of this.state.candidate_files) {
-      if (n >= MAX_VIEW_FILES) break;
+      if (n >= this.limits.max_view_files) break;
       if (yield* this.ensureView(p)) n++;
     }
     transition(this.state, "REASON");
@@ -363,7 +405,7 @@ export class CodingAgent implements ICodingAgent {
 
   private async *loadFocus(paths: string[]): AsyncGenerator<AgentEvent, View[]> {
     const out: View[] = [];
-    for (const p of paths.slice(0, MAX_VIEW_FILES)) { const v = yield* this.ensureView(p); if (v) out.push(v); }
+    for (const p of paths.slice(0, this.limits.max_view_files)) { const v = yield* this.ensureView(p); if (v) out.push(v); }
     return out;
   }
 
@@ -372,15 +414,67 @@ export class CodingAgent implements ICodingAgent {
     const raw = Array.isArray(x.edits) ? x.edits : [];
     if (raw.length > 6) throw new Error("too many edits (max 6)");
     const edits: ProposedEdit[] = raw.map((e: any, i: number) => {
-      if (!e || !["replace", "patch", "write", ...(this.d.deletePath ? ["delete"] : [])].includes(e.op)) throw new Error(`edit ${i + 1}: unsupported operation`);
+      if (!e || !["replace", "multi_replace", "patch", "write", ...(this.d.deletePath ? ["delete"] : [])].includes(e.op)) throw new Error(`edit ${i + 1}: unsupported operation`);
       if (typeof e.path !== "string" || !e.path) throw new Error(`edit ${i + 1}: "path" is required`);
       if (e.op === "replace" && (typeof e.old_text !== "string" || typeof e.new_text !== "string")) throw new Error(`edit ${i + 1}: replace needs old_text and new_text`);
+      if (e.op === "multi_replace") {
+        if (!Array.isArray(e.edits) || e.edits.length === 0 || e.edits.some((sub: any) => !sub || typeof sub.old_text !== "string" || typeof sub.new_text !== "string")) {
+          throw new Error(`edit ${i + 1}: multi_replace needs non-empty edits array of { old_text, new_text }`);
+        }
+      }
       if (e.op === "patch" && typeof e.patch !== "string") throw new Error(`edit ${i + 1}: patch needs "patch"`);
       if (e.op === "write" && typeof e.content !== "string") throw new Error(`edit ${i + 1}: write needs "content"`);
-      return { op: e.op, path: e.path, patch: e.patch, old_text: e.old_text, new_text: e.new_text, content: e.content, status: "pending" } as ProposedEdit;
+      return { op: e.op, path: e.path, patch: e.patch, old_text: e.old_text, new_text: e.new_text, edits: e.edits, content: e.content, status: "pending" } as ProposedEdit;
     });
-    return { reasoning: String(x.reasoning ?? "").slice(0, 500), noChange: x.no_change_needed === true, edits };
+    const readFiles: { path: string; start_line?: number; end_line?: number; around_line?: number; context_lines?: number; symbol?: string }[] = [];
+    if (Array.isArray(x.read_files)) {
+      const seenKeys = new Set<string>();
+      for (const item of x.read_files) {
+        if (readFiles.length >= 4) break;
+        if (typeof item === "string" && item.trim()) {
+          const p = item.trim();
+          if (!seenKeys.has(p)) { seenKeys.add(p); readFiles.push({ path: p }); }
+        } else if (item && typeof item.path === "string" && item.path.trim()) {
+          const p = item.path.trim();
+          const entry: { path: string; start_line?: number; end_line?: number; around_line?: number; context_lines?: number; symbol?: string } = { path: p };
+          if (typeof item.start_line === "number") entry.start_line = item.start_line;
+          if (typeof item.end_line === "number") entry.end_line = item.end_line;
+          if (typeof item.around_line === "number") entry.around_line = item.around_line;
+          if (typeof item.context_lines === "number") entry.context_lines = item.context_lines;
+          if (typeof item.symbol === "string" && item.symbol.trim()) entry.symbol = item.symbol.trim();
+          const key = JSON.stringify(entry);
+          if (!seenKeys.has(key)) { seenKeys.add(key); readFiles.push(entry); }
+        }
+      }
+    }
+    const searchQueries: string[] = Array.isArray(x.search_queries)
+      ? [...new Set<string>(x.search_queries.filter((q: unknown): q is string => typeof q === "string" && q.trim().length > 0).map((q: string) => q.trim()))].slice(0, 3)
+      : [];
+    return { reasoning: String(x.reasoning ?? "").slice(0, 500), noChange: x.no_change_needed === true, edits, readFiles, searchQueries };
   };
+
+  private async *exploreMore(
+    readFiles: { path: string; start_line?: number; end_line?: number; around_line?: number; context_lines?: number; symbol?: string }[],
+    searchQueries: string[]
+  ): AsyncGenerator<AgentEvent> {
+    const queue = [...readFiles];
+    for (const q of searchQueries) {
+      const r = yield* this.callTool("search", { query: q, kind: "text", k: 5 });
+      if (r.ok) {
+        for (const h of (r.data as any).hits ?? []) {
+          if (!this.state.search_hits.some((s) => s.path === h.path)) {
+            this.state.search_hits.push({ path: h.path, line: h.line_start, symbol: h.symbol });
+          }
+          if (!queue.some((rf) => rf.path === h.path) && queue.length < 4) {
+            queue.push(h.line_start && h.line_start > 100 ? { path: h.path, around_line: h.line_start, context_lines: 40 } : { path: h.path });
+          }
+        }
+      }
+    }
+    for (const rf of queue.slice(0, 4)) {
+      yield* this.ensureView(rf.path, rf);
+    }
+  }
 
   private async *doReason(): AsyncGenerator<AgentEvent> {
     if (++this.state.iteration > this.limits.max_iterations) throw new LimitError(`iteration limit reached (${this.limits.max_iterations})`);
@@ -400,7 +494,15 @@ export class CodingAgent implements ICodingAgent {
     const out = yield* this.askModel("coder", this.editPrompt(), sections, this.parseEdits, "edit proposal");
     this.state.reasoning = out.reasoning;
     if (out.noChange) { this.state.proposed_edits = []; transition(this.state, "VERIFY"); return; }
-    if (out.edits.length === 0) { this.fail("the model proposed no edits"); return; }
+    if (out.edits.length === 0) {
+      if ((out.readFiles.length > 0 || out.searchQueries.length > 0) && this.explorationRounds < 2) {
+        this.explorationRounds++;
+        yield* this.exploreMore(out.readFiles, out.searchQueries);
+        return; // remain in REASON with newly loaded context
+      }
+      this.fail("the model proposed no edits");
+      return;
+    }
     this.state.proposed_edits = out.edits;
     transition(this.state, "EDIT");
   }
@@ -419,7 +521,11 @@ export class CodingAgent implements ICodingAgent {
         args = { path: e.path, content: e.content, allow_overwrite: this.state.failed_targeted_edit_paths.includes(e.path) };
       } else {
         name = "apply_patch";
-        args = e.op === "patch" ? { path: e.path, patch: e.patch } : { path: e.path, old_text: e.old_text, new_text: e.new_text };
+        args = e.op === "patch"
+          ? { path: e.path, patch: e.patch }
+          : e.op === "multi_replace"
+            ? { path: e.path, edits: e.edits }
+            : { path: e.path, old_text: e.old_text, new_text: e.new_text };
         if (this.state.files_read[e.path]) args.expected_hash = this.state.files_read[e.path];
       }
       const res = yield* this.callTool(name, args);
@@ -444,7 +550,7 @@ export class CodingAgent implements ICodingAgent {
       } else {
         e.status = "failed";
         e.error = res.error ?? "failed";
-        if ((e.op === "patch" || e.op === "replace") && !this.state.failed_targeted_edit_paths.includes(e.path)) this.state.failed_targeted_edit_paths.push(e.path);
+        if ((e.op === "patch" || e.op === "replace" || e.op === "multi_replace") && !this.state.failed_targeted_edit_paths.includes(e.path)) this.state.failed_targeted_edit_paths.push(e.path);
         yield* this.observe(name, false, `edit rejected for ${e.path}: ${e.error}`);
       }
     }
@@ -577,8 +683,25 @@ export class CodingAgent implements ICodingAgent {
     const changed = this.changedPaths();
     // Delta: only files that changed, or that the failure output names, are re-sent in full.
     const mentioned = Object.keys(this.state.files_read).filter((p) => !changed.includes(p) && (failure.includes(p) || failure.includes(path.posix.basename(p))));
-    const focusPaths = changed.length ? [...changed, ...mentioned] : [...new Set([...mentioned, ...Object.keys(this.state.files_read)])];
-    const views = yield* this.loadFocus(focusPaths);
+    const traceDiscovered: string[] = [];
+    const traceOpts = new Map<string, { around_line?: number; context_lines?: number }>();
+    for (const loc of extractLocationsFromFailure(failure)) {
+      if (traceDiscovered.length >= 2) break;
+      const checked = this.sandbox.resolve(loc.path, false);
+      if (checked.ok && existsSync(checked.abs) && statSync(checked.abs).isFile()
+          && !changed.includes(checked.rel) && !mentioned.includes(checked.rel) && !traceDiscovered.includes(checked.rel)) {
+        traceDiscovered.push(checked.rel);
+        if (loc.line && loc.line > 100) traceOpts.set(checked.rel, { around_line: loc.line, context_lines: 60 });
+      }
+    }
+    const focusPaths = changed.length
+      ? [...changed, ...mentioned, ...traceDiscovered]
+      : [...new Set([...mentioned, ...traceDiscovered, ...Object.keys(this.state.files_read)])];
+    const views: View[] = [];
+    for (const p of focusPaths.slice(0, this.limits.max_view_files)) {
+      const v = yield* this.ensureView(p, traceOpts.get(p));
+      if (v) views.push(v);
+    }
     const omitted = Object.entries(this.state.files_read).filter(([p]) => !focusPaths.includes(p)).map(([p, h]) => `- ${p} (unchanged since read, hash ${h.slice(0, 8)}; omitted)`).join("\n");
     const diff = this.finalDiff(changed);
     const sections: PromptSection[] = [
@@ -593,6 +716,16 @@ export class CodingAgent implements ICodingAgent {
     ];
     const out = yield* this.askModel("coder", this.editPrompt(), async () => sections, this.parseEdits, "fix proposal");
     this.state.reasoning = out.reasoning || this.state.reasoning;
+    if (out.noChange) {
+      this.state.proposed_edits = [];
+      transition(this.state, "VERIFY");
+      return;
+    }
+    if (out.edits.length === 0 && (out.readFiles.length > 0 || out.searchQueries.length > 0)) {
+      yield* this.exploreMore(out.readFiles, out.searchQueries);
+      transition(this.state, "FIX");
+      return;
+    }
     this.state.proposed_edits = out.edits;
     const applied = out.edits.length ? yield* this.applyProposed() : 0;
     if (applied > 0) { yield* this.formatChanged(); transition(this.state, "TEST"); }

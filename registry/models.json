@@ -8,7 +8,7 @@
     "context_limit": 40960,
     "backend_requirements": ["cpu", "metal", "cuda", "vulkan"],
     "estimated_memory_gb": 0.64,
-    "capabilities": ["tool_calling"],
+    "capabilities": ["tool_calling", "reasoning"],
     "layers": 28,
     "attention_heads": 16,
     "kv_heads": 8,
@@ -135,7 +135,8 @@
     "estimated_memory_gb": 14.0,
     "capabilities": [
       "tool_calling",
-      "long_context"
+      "long_context",
+      "reasoning"
     ]
   },
   {
@@ -178,7 +179,8 @@
     "estimated_memory_gb": 18.6,
     "capabilities": [
       "tool_calling",
-      "long_context"
+      "long_context",
+      "reasoning"
     ]
   },
   {

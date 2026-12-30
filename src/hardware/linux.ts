@@ -1,9 +1,29 @@
 import { readFileSync, existsSync, readdirSync } from "fs";
 import { execSync } from "child_process";
+import os from "os";
 import type { ThermalState, Confidence, GpuBackend } from "../types/index";
 
 /** RAM the OS itself needs headroom for, before we ever compute a model's budget. */
 export const OS_RESERVE_GB = 1.0;
+
+/** Parse MemAvailable (in bytes) from Linux /proc/meminfo content. */
+export function parseAvailableMemory(meminfo: string): number | null {
+  const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB\s*$/m);
+  if (!match) return null;
+  const kb = Number(match[1]);
+  if (!Number.isSafeInteger(kb) || kb < 0) return null;
+  const bytes = kb * 1024;
+  return Number.isSafeInteger(bytes) ? bytes : null;
+}
+
+/** Read reclaimable Linux available memory via /proc/meminfo, falling back to os.freemem(). */
+export function readAvailableMemory(): number {
+  try {
+    const available = parseAvailableMemory(readFileSync("/proc/meminfo", "utf8"));
+    if (available !== null) return Math.min(available, os.totalmem());
+  } catch { /* fallback to conservative os.freemem() */ }
+  return os.freemem();
+}
 
 export function readThermal(): { state: ThermalState; confidence: Confidence } {
   // /sys/class/thermal/thermal_zone*/temp is in millidegrees C where present. Container
