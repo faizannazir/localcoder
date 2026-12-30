@@ -84,19 +84,64 @@ export class AdaptiveContextManager {
     }
 
     // --- Layer: project memory (non-stale only — current-state precedence) -----------
-    const memoryEntries = this.memory.listMemory({ includeStale: false });
-    const staleCount = this.memory.listMemory({ includeStale: true }).length - memoryEntries.length;
+    const metadataCap = budgetMax >= 256 ? Math.floor(budgetMax * 0.35) : budgetMax;
+    let metadataUsed = 0;
+    const chargeMetadata = async (path: string, content: string, why: string, layer: ContextLayer): Promise<boolean> => {
+      if (seenContent.has(content)) {
+        explanations.push({ layer, path, why, included: false, tokens: 0, reason_excluded: "duplicate of already-included content" });
+        return false;
+      }
+      const { count, basis } = await this.tokenCounter.count(content);
+      if (basis === "measured") sawMeasured = true;
+      else sawEstimated = true;
+      rawEstimate += count;
+      if (metadataUsed + count > metadataCap) {
+        explanations.push({ layer, path, why, included: false, tokens: count, reason_excluded: "over metadata layer cap" });
+        return false;
+      }
+      if (used + count > budgetMax) {
+        explanations.push({ layer, path, why, included: false, tokens: count, reason_excluded: "over budget" });
+        return false;
+      }
+      used += count;
+      metadataUsed += count;
+      seenContent.add(content);
+      files.push({ path, snippet: content, why });
+      explanations.push({ layer, path, why, included: true, tokens: count });
+      if (!layersIncluded.includes(layer)) layersIncluded.push(layer);
+      return true;
+    };
+
+    const queryTokens = [...new Set((request.query.toLowerCase().match(/[\p{L}\p{N}_$]{3,}/gu) ?? []))];
+    const allMemories = this.memory.listMemory({ includeStale: true });
+    const memoryEntries = allMemories.filter((entry) => !entry.stale);
+    const staleCount = allMemories.length - memoryEntries.length;
     staleSkipped += staleCount;
-    for (const entry of memoryEntries) {
+
+    const scoreMemory = (entry: (typeof memoryEntries)[number]): number => {
+      let score = 0;
+      if (request.currentFile && entry.related_files.includes(request.currentFile)) score += 3;
+      const lowerContent = entry.content.toLowerCase();
+      const lowerFiles = entry.related_files.join(" ").toLowerCase();
+      for (const tok of queryTokens) {
+        if (lowerContent.includes(tok) || lowerFiles.includes(tok)) score += 1;
+      }
+      return score;
+    };
+    const rankedMemories = memoryEntries
+      .map((entry, idx) => ({ entry, idx, score: scoreMemory(entry) }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx);
+
+    for (const { entry } of rankedMemories) {
       const { snippet } = this.compress(entry.content, "conversation");
-      await chargeAndAdd(`memory:${entry.id}`, snippet, `project memory: ${entry.category}`, "project");
+      await chargeMetadata(`memory:${entry.id}`, snippet, `project memory: ${entry.category}`, "project");
     }
 
     // --- Layer: conversation (compact cross-chat summary, never a full transcript) ---
     if (request.sessionId) {
       const chat = this.memory.getChatSummary(request.sessionId);
       if (chat) {
-        await chargeAndAdd(`chat:${chat.session_id}`, chat.summary, "prior conversation summary", "conversation");
+        await chargeMetadata(`chat:${chat.session_id}`, chat.summary, "prior conversation summary", "conversation");
       }
     }
 

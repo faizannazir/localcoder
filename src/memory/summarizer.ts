@@ -19,15 +19,46 @@ export function hashOf(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-function heuristicSummary(content: string): string {
+function extractOutlineLines(lines: string[]): string[] {
+  const declRe = /^\s*(?:export\s+(?:default\s+)?|class\s+|interface\s+|type\s+|enum\s+|function\s+|async\s+function\s+|def\s+|async\s+def\s+|fn\s+|func\s+|struct\s+|impl\s+)/;
+  const out: string[] = [];
+  for (const line of lines) {
+    if (declRe.test(line)) {
+      out.push(line.trim().slice(0, 100));
+      if (out.length >= 12) break;
+    }
+  }
+  return out;
+}
+
+function heuristicSummary(content: string, kind: SummaryCacheEntry["kind"]): string {
   if (content.length <= NO_COMPRESSION_THRESHOLD) return content;
   const lines = content.split("\n");
   if (lines.length <= HEAD_LINES + TAIL_LINES + 1) return content;
 
   const head = lines.slice(0, HEAD_LINES);
+  const middle = lines.slice(HEAD_LINES, -TAIL_LINES);
   const tail = lines.slice(-TAIL_LINES);
-  const omitted = lines.length - HEAD_LINES - TAIL_LINES;
-  return [...head, `... (${omitted} lines omitted, ${content.length.toLocaleString()} chars total — see full content by hash if needed) ...`, ...tail].join("\n");
+  const omitted = middle.length;
+  const base = [...head, `... (${omitted} lines omitted, ${content.length.toLocaleString()} chars total — see full content by hash if needed) ...`, ...tail].join("\n");
+
+  if (kind === "file") {
+    const outline = extractOutlineLines(middle);
+    if (outline.length > 0) {
+      const withOutline = [
+        ...head,
+        `... (${omitted} lines omitted, ${content.length.toLocaleString()} chars total — see full content by hash if needed) ...`,
+        "// Outline of omitted section:",
+        ...outline.map((l) => `//   ${l}`),
+        ...tail,
+      ].join("\n");
+      if (withOutline.length <= content.length * 0.75) {
+        return withOutline;
+      }
+    }
+  }
+
+  return base;
 }
 
 export interface SummarizeResult {
@@ -43,7 +74,7 @@ export function getOrCreateSummary(store: MemoryStore, content: string, kind: Su
     return { entry: cached, cacheHit: true, tokensSavedEstimate: Math.max(0, Math.ceil((content.length - cached.summary.length) / 4)) };
   }
 
-  const summary = heuristicSummary(content);
+  const summary = heuristicSummary(content, kind);
   const entry: SummaryCacheEntry = {
     content_hash,
     kind,

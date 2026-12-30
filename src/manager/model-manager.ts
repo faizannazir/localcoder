@@ -79,9 +79,13 @@ export class DefaultModelManager implements IModelManager {
     signal?.throwIfAborted();
     const existing = this.residents.get(decision.model_id);
     if (existing) {
-      existing.loaded.last_used_at = new Date().toISOString();
-      existing.loaded.priority = priority;
-      return existing.loaded;
+      if (existing.decision.ctx_window >= decision.ctx_window) {
+        existing.loaded.last_used_at = new Date().toISOString();
+        existing.loaded.priority = priority;
+        return existing.loaded;
+      }
+      // Upgrade context window after active users drain so agent requests are not trapped in a smaller chat context.
+      await this.unloadResident(decision.model_id, signal);
     }
 
     const entry = this.lookup(decision.model_id);
@@ -142,6 +146,10 @@ export class DefaultModelManager implements IModelManager {
 
   residentContext(modelId: string): number | undefined {
     return this.residents.get(modelId)?.decision.ctx_window;
+  }
+
+  residentDecision(modelId: string): RoutingDecision | undefined {
+    return this.residents.get(modelId)?.decision;
   }
 
   /**

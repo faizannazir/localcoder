@@ -2,6 +2,7 @@ import type { HardwareProfiler, ModelRegistryEntry, PolicyEngine, TaskClassifier
 import type { DefaultModelManager } from "../manager/model-manager";
 import type { DefaultModelRouter } from "../router/router";
 import type { FoundryLocal } from "../inference/foundry-local";
+import type { ProviderConfig } from "../inference/remote-provider";
 
 export interface AppContext {
   profiler: HardwareProfiler;
@@ -11,6 +12,7 @@ export interface AppContext {
   modelManager: DefaultModelManager;
   registry: ModelRegistryEntry[];
   foundry?: FoundryLocal;
+  providers?: Map<string, ProviderConfig>;
   baseDir: string;
   /** The workspace the agent operates on (isolated per repository). */
   repoRoot: string;

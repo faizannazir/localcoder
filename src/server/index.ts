@@ -18,9 +18,12 @@ import { handleModelResidency, handleModels } from "./routes/models";
 import { handleResource } from "./routes/resource";
 import { handleChatCompletions } from "./routes/chat";
 import { handleCompletions } from "./routes/completions";
-import { handleAgentRun, handleAgentUndo } from "./routes/agent";
+import { handleAnthropicMessages } from "./routes/anthropic";
+import { handleAgentOrchestrate, handleAgentRun, handleAgentUndo } from "./routes/agent";
 import { CONTROL_ROUTE, handleServerControl, type ServerControl } from "./control";
 import { FoundryLocal } from "../inference/foundry-local";
+import { loadProviders, type ProviderConfig } from "../inference/remote-provider";
+import { loadAgentConfig } from "../agent/config";
 
 export interface ServeOptions {
   port?: number;
@@ -30,33 +33,42 @@ export interface ServeOptions {
   openWorkspaceIndex?: boolean;
   control?: ServerControl;
   foundryEndpoint?: string;
+  providers?: Record<string, ProviderConfig>;
   /** Test seam: supply a specific InferenceBackend (e.g. a scripted one in unit tests). */
   backendFactory?: () => import("../types/index").InferenceBackend;
 }
 
-const MAX_BODY_BYTES = 1024 * 1024;
+function maxBodyBytes(): number {
+  const raw = process.env.LOCALCODER_MAX_BODY_BYTES?.trim();
+  if (raw && /^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && n > 0) return n;
+  }
+  return 1024 * 1024;
+}
 
 class RequestBodyError extends Error {
   constructor(readonly status: 400 | 413, message: string) { super(message); }
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const limit = maxBodyBytes();
   return new Promise((resolve, reject) => {
     req.once("error", reject);
-    if (Number(req.headers["content-length"]) > MAX_BODY_BYTES) {
+    if (Number(req.headers["content-length"]) > limit) {
       req.resume();
-      reject(new RequestBodyError(413, "Request body exceeds the 1 MiB limit."));
+      reject(new RequestBodyError(413, `Request body exceeds the ${limit === 1024 * 1024 ? "1 MiB" : `${limit}-byte`} limit.`));
       return;
     }
     const chunks: Buffer[] = [];
     let bytes = 0;
     const onData = (chunk: Buffer) => {
       bytes += chunk.length;
-      if (bytes > MAX_BODY_BYTES) {
+      if (bytes > limit) {
         chunks.length = 0;
         req.removeListener("data", onData);
         req.resume();
-        reject(new RequestBodyError(413, "Request body exceeds the 1 MiB limit."));
+        reject(new RequestBodyError(413, `Request body exceeds the ${limit === 1024 * 1024 ? "1 MiB" : `${limit}-byte`} limit.`));
         return;
       }
       chunks.push(chunk);
@@ -67,7 +79,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
       reject(new RequestBodyError(400, "Request body was interrupted."));
     });
     req.once("end", () => {
-      if (bytes > MAX_BODY_BYTES) return;
+      if (bytes > limit) return;
       if (bytes === 0) return resolve({});
       try {
         resolve(JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")));
@@ -94,6 +106,14 @@ export function buildContext(opts: ServeOptions = {}): AppContext {
   const indexStore = hasIndex ? openIndexStore(repoRoot) : undefined;
   const contextManager = indexStore ? new DefaultContextManager(indexStore, new EstimatingTokenCounter()) : undefined;
 
+  let projectProviders = opts.providers;
+  if (!projectProviders) {
+    try { projectProviders = loadAgentConfig(repoRoot).providers; } catch { /* ignore unreadable agent.json */ }
+  }
+  const providers = opts.baseDir !== undefined && !opts.providers
+    ? new Map<string, ProviderConfig>()
+    : loadProviders(projectProviders);
+
   return {
     profiler: new HardwareProfiler(),
     policyEngine: new DefaultPolicyEngine(),
@@ -102,6 +122,7 @@ export function buildContext(opts: ServeOptions = {}): AppContext {
     modelManager: new DefaultModelManager(registry, backendFactory),
     registry,
     foundry,
+    providers: providers.size > 0 ? providers : undefined,
     baseDir,
     repoRoot,
     indexStore,
@@ -115,7 +136,11 @@ export function createServer(ctx: AppContext, security: SecurityOptions = securi
     const abort = () => cancellation.abort();
     res.once("close", abort);
     try {
-      if (control && req.url === CONTROL_ROUTE && (req.method === "GET" || req.method === "POST")) {
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname.replace(/\/+$/, "") || "/";
+      const method = req.method ?? "GET";
+
+      if (control && pathname === CONTROL_ROUTE && (method === "GET" || method === "POST")) {
         return handleServerControl(req, res, control);
       }
       const denied = checkRequest(req, security);
@@ -123,38 +148,65 @@ export function createServer(ctx: AppContext, security: SecurityOptions = securi
         res.writeHead(denied.status, { "Content-Type": "application/json" });
         return void res.end(JSON.stringify({ error: { message: denied.message } }));
       }
-      const url = req.url ?? "/";
-      const method = req.method ?? "GET";
+      const origin = req.headers.origin;
+      if (origin && security.allowedOrigins.includes(origin)) {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Vary", "Origin");
+      }
+      if (method === "OPTIONS") {
+        if (origin && security.allowedOrigins.includes(origin)) {
+          res.writeHead(204, {
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key, anthropic-version",
+            "Access-Control-Max-Age": "600",
+          });
+          return void res.end();
+        }
+        res.writeHead(403, { "Content-Type": "application/json" });
+        return void res.end(JSON.stringify({ error: { message: "Cross-origin preflight is not allowed." } }));
+      }
 
-      if (method === "GET" && url === "/v1/models") {
-        return await handleModels(undefined, res, ctx, cancellation.signal);
+      if (method === "GET" && pathname === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return void res.end(JSON.stringify({ status: "ok", resident_models: ctx.modelManager.resident().length }));
       }
-      if (method === "POST" && (url === "/v1/models/load" || url === "/v1/models/unload")) {
-        return await handleModelResidency(await readJsonBody(req), res, ctx, url.endsWith("/unload") ? "unload" : "load");
+      if (method === "GET" && pathname === "/v1/models") {
+        const includeVirtual = parsedUrl.searchParams.get("include_virtual") === "true";
+        return await handleModels(undefined, res, ctx, cancellation.signal, { includeVirtual });
       }
-      if (method === "GET" && url === "/v1/resource") {
+      if (method === "POST" && (pathname === "/v1/models/load" || pathname === "/v1/models/unload")) {
+        return await handleModelResidency(await readJsonBody(req), res, ctx, pathname.endsWith("/unload") ? "unload" : "load");
+      }
+      if (method === "GET" && pathname === "/v1/resource") {
         return await handleResource(undefined, res, ctx);
       }
-      if (method === "POST" && url === "/v1/chat/completions") {
+      if (method === "POST" && pathname === "/v1/chat/completions") {
         const body = await readJsonBody(req);
         return await handleChatCompletions(body, res, ctx, cancellation.signal);
       }
-      if (method === "POST" && url === "/v1/completions") {
+      if (method === "POST" && pathname === "/v1/messages") {
+        const body = await readJsonBody(req);
+        return await handleAnthropicMessages(body, res, ctx, cancellation.signal);
+      }
+      if (method === "POST" && pathname === "/v1/completions") {
         const body = await readJsonBody(req);
         return await handleCompletions(body, res, ctx, cancellation.signal);
       }
-
-      if (method === "POST" && url === "/v1/agent/run") {
+      if (method === "POST" && pathname === "/v1/agent/run") {
         const body = await readJsonBody(req);
         return await handleAgentRun(body, res, ctx, req, cancellation.signal);
       }
-      if (method === "POST" && url === "/v1/agent/undo") {
+      if (method === "POST" && pathname === "/v1/agent/orchestrate") {
+        const body = await readJsonBody(req);
+        return await handleAgentOrchestrate(body, res, ctx, cancellation.signal);
+      }
+      if (method === "POST" && pathname === "/v1/agent/undo") {
         const body = await readJsonBody(req);
         return await handleAgentUndo(body, res, ctx);
       }
 
       res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: { message: `No route for ${method} ${url}` } }));
+      res.end(JSON.stringify({ error: { message: `No route for ${method} ${pathname}` } }));
     } catch (err) {
       if (!res.headersSent) {
         const status = err instanceof RequestBodyError ? err.status : 500;

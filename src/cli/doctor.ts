@@ -52,6 +52,9 @@ export async function runDoctor(): Promise<void> {
     lines.push(`                   ctx window: ${decision.ctx_window}, kv dtype: ${decision.kv_cache_dtype}, gpu offload: ${(decision.gpu_offload_fraction * 100).toFixed(0)}%`);
   }
   lines.push(`Coding agent     ${isRejection(agent) ? `none — ${agent.reason}` : `${agent.model_id} (context ${agent.ctx_window})`}`);
+  const toolCapable = registry.filter((e) => e.capabilities.includes("tool_calling")).map((e) => e.model_id);
+  lines.push(`Tool-capable     ${toolCapable.length ? toolCapable.join(", ") : "none (download qwen3-0.6b-q8-0 or another tool-calling model)"}`);
+  lines.push(`Orchestrate      ${isRejection(agent) ? "unavailable — no model fits budget" : `ready (planner/coder/reviewer via ${policy.memory_budget_gb >= 12 ? "resident" : "sequential"} strategy)`}`);
 
   // eslint-disable-next-line no-console
   console.log(lines.join("\n"));

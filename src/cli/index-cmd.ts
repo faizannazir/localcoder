@@ -8,6 +8,7 @@ export async function runIndex(args: string[]): Promise<void> {
   const status = args.includes("--status");
   const clear = args.includes("--clear");
   const watch = args.includes("--watch");
+  const full = args.includes("--full");
   const positional = args.find((a) => !a.startsWith("--"));
   const root = path.resolve(positional ?? ".");
 
@@ -30,13 +31,19 @@ export async function runIndex(args: string[]): Promise<void> {
 
   const memory = new MemoryStore(indexDbPath(root)); // enables STALE-marking of project memory on file changes during --watch
   const service = new IndexService(root, store, memory);
-  const result = await service.indexAll();
+  const existingStats = await store.stats();
+  const useSync = !full && existingStats.files > 0;
+  const syncResult = useSync ? await service.syncIndex() : null;
+  const result = syncResult ?? await service.indexAll();
 
   // eslint-disable-next-line no-console
   console.log(`Indexed:`);
   console.log(`  files: ${result.files.toLocaleString()}`);
   console.log(`  symbols: ${result.symbols.toLocaleString()}`);
   console.log(`  languages: ${result.languages.length} (${result.languages.join(", ") || "none detected"})`);
+  if (syncResult) {
+    console.log(`  sync: +${syncResult.added} ~${syncResult.modified} -${syncResult.removed} (=${syncResult.unchanged} unchanged)`);
+  }
   console.log(`  duration: ${(result.duration_ms / 1000).toFixed(2)}s  [measured, this run]`);
   console.log(``);
 

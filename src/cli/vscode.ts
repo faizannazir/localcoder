@@ -1,13 +1,18 @@
 import { parseArgs } from "node:util";
 import { serverPort, serverRequest } from "./server-client";
+import { runOpencode } from "./opencode";
 
 export async function runVscode(args: string[]): Promise<void> {
+  if (args.includes("--opencode")) {
+    await runOpencode(args.filter((arg) => arg !== "--opencode"));
+    return;
+  }
   const { values, positionals } = parseArgs({
     args, allowPositionals: true,
-    options: { port: { type: "string" }, tools: { type: "boolean" }, continue: { type: "boolean" }, "input-tokens": { type: "string" } },
+    options: { port: { type: "string" }, tools: { type: "boolean" }, continue: { type: "boolean" }, opencode: { type: "boolean" }, "input-tokens": { type: "string" } },
   });
   if (!positionals.length) {
-    throw new Error("Usage: localcoder vscode <model-id> [<model-id> ...] [--continue] [--tools] [--port <port>] [--input-tokens <count>]");
+    throw new Error("Usage: localcoder vscode <model-id> [<model-id> ...] [--continue|--opencode] [--tools] [--port <port>] [--input-tokens <count>]");
   }
   const port = await serverPort(values.port);
   const { data, foundry_error } = await serverRequest<{ data: { id: string; capabilities?: string[]; owned_by?: string }[]; foundry_error?: string }>(port, "/v1/models");
@@ -31,7 +36,7 @@ export async function runVscode(args: string[]): Promise<void> {
     if (!foundry) {
       const budget = Object.hasOwn(budgets, id) ? budgets[id] : undefined;
       if (!budget) throw new Error(`Model "${id}" does not fit the current memory budget. Run localcoder doctor.`);
-      output = Math.min(budget.max_output_tokens, Math.floor(budget.context_window / 4), 1024);
+      output = Math.min(budget.max_output_tokens, Math.floor(budget.context_window / 4), 4096);
       input = budget.context_window - output - 256;
       if (input <= 0) throw new Error(`Model "${id}" has insufficient context for editor use.`);
     }

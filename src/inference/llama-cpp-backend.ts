@@ -4,7 +4,7 @@ import { randomUUID } from "crypto";
 import { locateLlamaServer } from "../util/paths";
 import type { InferenceBackend, ModelRegistryEntry, RoutingDecision, PromptPayload, GenParams, TokenEvent } from "../types/index";
 
-const HEALTH_POLL_INTERVAL_MS = 300;
+const HEALTH_POLL_DELAYS_MS = [25, 50, 100, 150, 200];
 const HEALTH_TIMEOUT_MS = 60_000;
 /** Every llama-server we spawned. If this process exits for any reason we can still run code for, they are killed — no orphans. */
 const liveProcs = new Set<ChildProcess>();
@@ -13,6 +13,24 @@ function installExitHook() {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.on("exit", () => { for (const p of liveProcs) { try { p.kill("SIGKILL"); } catch { /* already gone */ } } });
+}
+
+function parsePositiveIntEnv(value: string | undefined): string | null {
+  if (!value || !/^\d+$/.test(value.trim())) return null;
+  const n = Number(value.trim());
+  return Number.isSafeInteger(n) && n > 0 ? String(n) : null;
+}
+
+function resolveCacheRamMb(decision: RoutingDecision): string {
+  const envRaw = process.env.LOCALCODER_CACHE_RAM_MB?.trim();
+  if (envRaw !== undefined && envRaw !== "" && /^\d+$/.test(envRaw)) {
+    const n = Number(envRaw);
+    if (Number.isSafeInteger(n) && n >= 0) return String(n);
+  }
+  if (typeof decision.prompt_cache_mb === "number" && Number.isFinite(decision.prompt_cache_mb) && decision.prompt_cache_mb > 0) {
+    return String(Math.floor(decision.prompt_cache_mb));
+  }
+  return "0"; // llama-server's default prompt cache may use up to 8192 MiB of host RAM, silently outside the memory budget the router enforced
 }
 
 /**
@@ -29,6 +47,7 @@ function gpuLayersFor(fraction: number): number {
 }
 
 async function waitForHealth(port: () => number | null, alias: string, deadline: number, signal: AbortSignal): Promise<number> {
+  let attempt = 0;
   while (Date.now() < deadline && !signal.aborted) {
     const candidate = port();
     if (candidate) {
@@ -40,13 +59,14 @@ async function waitForHealth(port: () => number | null, alias: string, deadline:
         }
       } catch { /* the owned server may still be starting */ }
     }
-    if (!signal.aborted) await new Promise((resolve) => setTimeout(resolve, HEALTH_POLL_INTERVAL_MS));
+    const delayMs = HEALTH_POLL_DELAYS_MS[Math.min(attempt++, HEALTH_POLL_DELAYS_MS.length - 1)];
+    if (!signal.aborted) await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
   signal.throwIfAborted();
   throw new Error(`llama-server did not become healthy within ${HEALTH_TIMEOUT_MS}ms.`);
 }
 
-/** Shared parser for llama.cpp's SSE-ish "data: {...}\n\n" stream framing. */
+/** Shared parser for llama.cpp's SSE-ish "data: {...}\n\n" stream framing (supports LF and CRLF). */
 async function* readSseObjects(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -57,16 +77,32 @@ async function* readSseObjects(body: ReadableStream<Uint8Array>): AsyncGenerator
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
-      let sep;
-      while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      for (;;) {
+        const lf = buffer.indexOf("\n\n");
+        const crlf = buffer.indexOf("\r\n\r\n");
+        let sep = -1;
+        let sepLen = 0;
+        if (lf !== -1 && (crlf === -1 || lf < crlf)) { sep = lf; sepLen = 2; }
+        else if (crlf !== -1) { sep = crlf; sepLen = 4; }
+        if (sep === -1) break;
+
         const rawEvent = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        const line = rawEvent.split("\n").find((l) => l.startsWith("data:"));
-        if (!line) continue;
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") return;
+        buffer = buffer.slice(sep + sepLen);
+        let dataLine: string | undefined;
+        let start = 0;
+        while (start <= rawEvent.length) {
+          let end = rawEvent.indexOf("\n", start);
+          if (end === -1) end = rawEvent.length;
+          if (rawEvent.startsWith("data:", start)) {
+            dataLine = rawEvent.slice(start + 5, end).trim();
+            break;
+          }
+          start = end + 1;
+        }
+        if (!dataLine) continue;
+        if (dataLine === "[DONE]") return;
         try {
-          yield JSON.parse(data);
+          yield JSON.parse(dataLine);
         } catch {
           /* partial/non-JSON chunk — skip rather than crash the stream */
         }
@@ -106,13 +142,21 @@ export class LlamaCppBackend implements InferenceBackend {
       "--alias", alias,
       "--host", "127.0.0.1",
       "--ctx-size", String(decision.ctx_window),
-      "--cache-ram", "0", // llama-server's default prompt cache may use up to 8192 MiB of host RAM, silently outside the memory budget the router enforced
+      "--cache-ram", resolveCacheRamMb(decision),
       "--parallel", "1", // llama-server splits --ctx-size across parallel slots; one slot keeps the full context (and the KV memory the router budgeted)
       "--n-gpu-layers", String(gpuLayersFor(decision.gpu_offload_fraction)),
       "--cache-type-k", decision.kv_cache_dtype,
       "--cache-type-v", decision.kv_cache_dtype,
     ];
-    if (entry.capabilities.includes("tool_calling")) args.push("--jinja");
+    if (entry.capabilities.includes("tool_calling") || entry.capabilities.includes("reasoning")) args.push("--jinja");
+    const flashAttn = process.env.LOCALCODER_FLASH_ATTN?.trim().toLowerCase();
+    if (flashAttn === "on" || flashAttn === "off" || flashAttn === "auto") {
+      args.push("--flash-attn", flashAttn);
+    }
+    const threads = parsePositiveIntEnv(process.env.LOCALCODER_THREADS);
+    if (threads) args.push("--threads", threads);
+    const batchSize = parsePositiveIntEnv(process.env.LOCALCODER_BATCH_SIZE);
+    if (batchSize) args.push("--batch-size", batchSize);
 
     const proc = spawn(this.binary, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     liveProcs.add(proc);
